@@ -1385,6 +1385,20 @@ impl Backend {
         Ok(steam.is_logged_in())
     }
 
+    /// Install Windows Steam into the configured CrossOver bottle for the
+    /// macOS Steam store (downloading it when needed). Returns whether the
+    /// bottle newly became ready.
+    pub async fn provision_windows_steam(&self) -> anyhow::Result<bool> {
+        let Some(steam) = self.store(Runner::Steam) else {
+            return Ok(false);
+        };
+        let provisioned = steam.provision_windows_steam().await?;
+        if provisioned {
+            self.rebuild_library();
+        }
+        Ok(provisioned)
+    }
+
     /// Disconnect a single store: sign out every account, stop local Steam
     /// detection (for Steam), clear embedded store browser cookies, and
     /// rebuild the library. Installed game files on disk are never deleted.

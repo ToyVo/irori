@@ -1,5 +1,7 @@
 use super::*;
-use irori_core::{AppSettings, HostPlatform};
+use irori_core::{
+    AppSettings, GameSettings, HostPlatform, InstallPlatform, LaunchRequest, OpContext,
+};
 
 fn write_manifest(lib: &Path, id: &str, name: &str) {
     std::fs::create_dir_all(lib.join("steamapps/common").join(name)).unwrap();
@@ -477,3 +479,278 @@ async fn renews_a_refused_access_token_instead_of_signing_out() {
 }
 
 mod extra;
+
+#[tokio::test]
+async fn provision_needs_a_configured_bottle() {
+    let dir = tempfile::tempdir().unwrap();
+    let steam = dir.path().join("Steam");
+    // No bottle configured: points at Settings, no filesystem touched.
+    let s = store(&steam, AppSettings::default());
+    s.init().await.unwrap();
+    let err = s.provision_windows_steam().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("CrossOver bottle"),
+        "points at Settings: {err:#}"
+    );
+    // Unknown bottle: names it and where Irori looked.
+    let app = AppSettings {
+        irori_windows_steam_bottle: "Nope".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let s = store(&steam, app);
+    s.init().await.unwrap();
+    let err = s.provision_windows_steam().await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Nope"), "names the bottle: {msg}");
+}
+
+fn bottle_fixture(dir: &std::path::Path, bottle: &str) -> std::path::PathBuf {
+    let steam = dir
+        .join("Bottles")
+        .join(bottle)
+        .join("drive_c/Program Files (x86)/Steam");
+    std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+    steam
+}
+
+fn fake_crossover_wine(dir: &std::path::Path, settings: &mut GameSettings) -> std::path::PathBuf {
+    use irori_core::WineKind;
+    let bin = dir.join("bin/wine");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"MZ").unwrap();
+    settings.wine_version = irori_core::WineInstallation {
+        bin: bin.to_string_lossy().into_owned(),
+        name: "FakeCrossOver".to_string(),
+        kind: WineKind::Crossover,
+        ..Default::default()
+    };
+    settings.wine_crossover_bottle = "GameBottle".to_string();
+    settings.auto_install_dxvk = false;
+    settings.auto_install_vkd3d = false;
+    settings.auto_install_dxvk_nvapi = false;
+    bin
+}
+
+fn bottle_launch_request(dir: &std::path::Path, settings: GameSettings) -> LaunchRequest {
+    LaunchRequest {
+        settings,
+        environment: Default::default(),
+        option: None,
+        extra_args: vec!["-novid".to_string()],
+        offline: true,
+        skip_version_check: true,
+        log_file: dir.join("log"),
+    }
+}
+
+fn bottle_store(
+    dir: &tempfile::TempDir,
+    game_settings: GameSettings,
+) -> (Arc<SteamStore>, LaunchRequest) {
+    let steam = dir.path().join("Steam");
+    write_manifest(&steam, "620", "Portal 2");
+    let bottle = bottle_fixture(dir.path(), "GameBottle");
+    // A real bottle has the client itself, not just game manifests.
+    std::fs::write(bottle.join("steam.exe"), b"MZ").unwrap();
+    write_manifest(&bottle, "400", "WindowsGame");
+    std::fs::write(
+        bottle.join("steamapps/common/WindowsGame/WindowsGame.exe"),
+        b"MZ",
+    )
+    .unwrap();
+    std::fs::create_dir_all(bottle.join("config")).unwrap();
+    std::fs::write(bottle.join("config/loginusers.vdf"), "\"users\"\n{\n}").unwrap();
+    let mut app = AppSettings {
+        irori_windows_steam_bottle: "GameBottle".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    // Client actions (install/uninstall) carry no per-game settings, so the
+    // app-level game defaults carry the same fake runtime.
+    app.game.wine_version = game_settings.wine_version.clone();
+    app.game.wine_crossover_bottle = game_settings.wine_crossover_bottle.clone();
+    app.game.auto_install_dxvk = false;
+    app.game.auto_install_vkd3d = false;
+    app.game.auto_install_dxvk_nvapi = false;
+    let store = store(&steam, app);
+    let request = bottle_launch_request(dir.path(), game_settings);
+    (store, request)
+}
+
+#[tokio::test]
+async fn launches_bottle_games_through_windows_steam() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game_settings = GameSettings::default();
+    let wine_bin = fake_crossover_wine(dir.path(), &mut game_settings);
+    let (s, request) = bottle_store(&dir, game_settings);
+    s.init().await.unwrap();
+    let plan = s
+        .launch("400", &request, OpContext::detached())
+        .await
+        .unwrap();
+    assert!(plan.watch.is_some(), "the session follows the game");
+    let opened = s.opener.opened();
+    assert_eq!(opened.len(), 1, "one handover, no fallback");
+    let cmd = &opened[0];
+    assert_eq!(cmd.program, wine_bin);
+    let args: Vec<String> = cmd
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let steam_exe = dir
+        .path()
+        .join("Bottles/GameBottle/drive_c/Program Files (x86)/Steam/steam.exe");
+    assert_eq!(
+        args[..3],
+        [
+            steam_exe.to_string_lossy().into_owned(),
+            "-applaunch".to_string(),
+            "400".to_string()
+        ]
+    );
+    assert!(
+        args.contains(&"-novid".to_string()),
+        "user args pass through"
+    );
+    assert_eq!(
+        cmd.env.get("CX_BOTTLE").map(String::as_str),
+        Some("GameBottle")
+    );
+    assert_eq!(
+        cmd.env.get("CX_BOTTLE_PATH").map(String::as_str),
+        Some(dir.path().join("Bottles").to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn mac_native_games_still_hand_to_the_mac_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game_settings = GameSettings::default();
+    fake_crossover_wine(dir.path(), &mut game_settings);
+    let (s, _) = bottle_store(&dir, game_settings);
+    s.init().await.unwrap();
+    let mut plain = bottle_launch_request(dir.path(), GameSettings::default());
+    plain.extra_args.clear();
+    s.launch("620", &plain, OpContext::detached())
+        .await
+        .unwrap();
+    let opened = s.opener.opened();
+    assert_eq!(
+        opened.last().unwrap().args.last().unwrap(),
+        "steam://rungameid/620",
+        "native games keep the Mac handoff, even with a bottle set"
+    );
+}
+
+#[tokio::test]
+async fn bottle_launch_without_a_bottle_sign_in_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let steam = dir.path().join("Steam");
+    let bottle = bottle_fixture(dir.path(), "GameBottle");
+    std::fs::write(bottle.join("steam.exe"), b"MZ").unwrap();
+    write_manifest(&bottle, "400", "WindowsGame");
+    std::fs::write(
+        bottle.join("steamapps/common/WindowsGame/WindowsGame.exe"),
+        b"MZ",
+    )
+    .unwrap();
+    // No config/loginusers.vdf: never signed into the bottle client.
+    let mut game_settings = GameSettings::default();
+    fake_crossover_wine(dir.path(), &mut game_settings);
+    let app = AppSettings {
+        irori_windows_steam_bottle: "GameBottle".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let s = store(&steam, app);
+    s.init().await.unwrap();
+    let request = bottle_launch_request(dir.path(), game_settings);
+    let err = s
+        .launch("400", &request, OpContext::detached())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Sign in"),
+        "points at the bottle client, not Wine internals: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn install_routes_by_where_the_game_can_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game_settings = GameSettings::default();
+    fake_crossover_wine(dir.path(), &mut game_settings);
+    let (s, _) = bottle_store(&dir, game_settings);
+    s.init().await.unwrap();
+    // Owned but installed nowhere and a bottle is ready: the bottle client.
+    s.client_action("999", ClientAction::Install).await.unwrap();
+    let opened = s.opener.opened();
+    assert_eq!(opened.len(), 1);
+    assert!(
+        opened[0].args.iter().any(|a| a == "steam://install/999"),
+        "bottle client installs it: {:?}",
+        opened[0].args
+    );
+    assert!(
+        opened[0].program.to_string_lossy().ends_with("wine"),
+        "through Wine, not the Mac opener: {:?}",
+        opened[0].program
+    );
+}
+
+#[tokio::test]
+async fn bottle_games_appear_as_windows_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let steam = dir.path().join("Steam");
+    // Native Mac game, installed by the Mac client.
+    write_manifest(&steam, "620", "Portal 2");
+    // Same app installed in both: the Mac copy must win, once.
+    write_manifest(&steam, "70", "Half-Life");
+    // Windows-only game, installed by Windows Steam in the bottle.
+    let bottle = dir
+        .path()
+        .join("Bottles/GameBottle/drive_c/Program Files (x86)/Steam");
+    write_manifest(&bottle, "400", "WindowsGame");
+    std::fs::write(
+        bottle.join("steamapps/common/WindowsGame/WindowsGame.exe"),
+        b"MZ",
+    )
+    .unwrap();
+    write_manifest(&bottle, "70", "Half-Life");
+    std::fs::write(
+        bottle.join("steamapps/common/Half-Life/Half-Life.exe"),
+        b"MZ",
+    )
+    .unwrap();
+
+    let settings = AppSettings {
+        irori_windows_steam_bottle: "GameBottle".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let s = store(&steam, settings);
+    s.init().await.unwrap();
+
+    let portal = s.game("620").expect("Mac game is listed");
+    assert!(portal.is_installed);
+    assert!(portal.is_mac_native);
+    assert_eq!(portal.platforms, vec![HostPlatform::current().native()]);
+    assert!(!s.library.read().is_bottle_game("620"));
+
+    let windows = s.game("400").expect("bottle game is listed");
+    assert!(windows.is_installed);
+    assert!(!windows.is_mac_native);
+    assert_eq!(windows.platforms, vec![InstallPlatform::Windows]);
+    assert!(s.library.read().is_bottle_game("400"));
+
+    let both = s.game("70").expect("game in both clients is listed");
+    assert_eq!(
+        s.games().iter().filter(|g| g.app_name == "70").count(),
+        1,
+        "installed in both clients, listed once"
+    );
+    assert!(both.is_mac_native, "the Mac copy wins");
+    assert!(!s.library.read().is_bottle_game("70"));
+}

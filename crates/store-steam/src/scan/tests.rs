@@ -322,3 +322,50 @@ fn detects_proton_windows_builds_without_platform_override() {
             .windows_build
     );
 }
+
+fn bottle_steamapps(dir: &std::path::Path, bottle: &str) -> std::path::PathBuf {
+    let apps = dir
+        .join("Bottles")
+        .join(bottle)
+        .join("drive_c/Program Files (x86)/Steam")
+        .join("steamapps");
+    std::fs::create_dir_all(&apps).unwrap();
+    apps
+}
+
+#[test]
+fn bottle_scan_respects_the_bottle_setting() {
+    use irori_core::AppSettings;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bottles = dir.path().join("Bottles");
+    std::fs::create_dir_all(&bottles).unwrap();
+    let apps = bottle_steamapps(dir.path(), "GameBottle");
+    let configured = |bottle: &str| AppSettings {
+        irori_windows_steam_bottle: bottle.to_string(),
+        crossover_bottles_path: bottles.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    let scan = scan_bottle(&configured("GameBottle"));
+    assert_eq!(
+        scan.dirs,
+        vec![apps.parent().unwrap().to_path_buf()],
+        "the bottle's Steam install, like steam_installs()"
+    );
+    assert!(scan.found, "the bottle exists");
+    // No steam.exe in the fixture yet: present but unprovisioned.
+    assert!(!scan.ready, "no client installed");
+    // A present client flips ready without changing the folders.
+    std::fs::write(apps.parent().unwrap().join("steam.exe"), b"MZ").unwrap();
+    let provisioned = scan_bottle(&configured("GameBottle"));
+    assert!(provisioned.ready);
+    assert_eq!(provisioned.dirs, scan.dirs);
+
+    let off = scan_bottle(&configured(""));
+    assert!(off.dirs.is_empty());
+    assert!(!off.found && !off.ready);
+    let missing = scan_bottle(&configured("Missing"));
+    assert!(missing.dirs.is_empty());
+    assert!(!missing.found && !missing.ready);
+}

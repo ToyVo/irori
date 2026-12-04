@@ -9,6 +9,7 @@ fn empty_card(runner: Runner) -> StoreCard {
         installed: 0,
         disabled: false,
         steam_local: true,
+        steam_bottle: None,
         expired: None,
         local: !runner.has_account(),
         accounts: Vec::new(),
@@ -67,6 +68,40 @@ fn classifies_stores_by_state() {
     steam_expired.user = Some("On disk".into());
     steam_expired.expired = Some("Token expired".into());
     assert_eq!(classify_card(&steam_expired), AccountSection::Connected);
+}
+
+#[test]
+fn steam_bottle_card_actions() {
+    use irori_steam::WindowsBottle;
+
+    assert_eq!(steam_bottle_action(None), SteamBottleAction::Hidden);
+    assert_eq!(
+        steam_bottle_action(Some(WindowsBottle {
+            bottle: "B".into(),
+            dir: "/b".into(),
+            found: false,
+            provisioned: false,
+        })),
+        SteamBottleAction::CreateBottle
+    );
+    assert_eq!(
+        steam_bottle_action(Some(WindowsBottle {
+            bottle: "B".into(),
+            dir: "/b".into(),
+            found: true,
+            provisioned: false,
+        })),
+        SteamBottleAction::Install
+    );
+    assert_eq!(
+        steam_bottle_action(Some(WindowsBottle {
+            bottle: "B".into(),
+            dir: "/b".into(),
+            found: true,
+            provisioned: true,
+        })),
+        SteamBottleAction::Ready
+    );
 }
 
 #[test]

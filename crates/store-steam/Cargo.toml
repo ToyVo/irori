@@ -20,6 +20,7 @@ futures.workspace = true
 # this computer only, so no TLS.
 tokio-tungstenite.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
 tracing.workspace = true
 notify = "8"
 sysinfo.workspace = true

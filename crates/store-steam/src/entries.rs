@@ -115,6 +115,8 @@ pub(crate) fn installed(
         // Steam still starts it, but the build is Windows': Proton runs it.
         // What changes inside its folder (ReShade) has to know.
         is_linux_native: base.is_linux_native && !app.windows_build,
+        // Same on macOS now that bottles can hold Windows builds.
+        is_mac_native: base.is_mac_native && !app.windows_build,
         is_installed: true,
         install: Some(InstalledInfo {
             install_path: app.install_path.to_string_lossy().into_owned(),
@@ -154,6 +156,7 @@ pub(crate) fn same(a: &GameInfo, b: &GameInfo) -> bool {
         && a.title == b.title
         && a.is_installed == b.is_installed
         && a.is_linux_native == b.is_linux_native
+        && a.is_mac_native == b.is_mac_native
         && a.store_hidden == b.store_hidden
         && (
             &a.art_cover,

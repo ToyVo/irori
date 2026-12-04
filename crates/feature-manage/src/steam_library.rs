@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use irori_steam::{
     ClientLibraryError, ClientLibraryMode, ClientLibraryState, SteamHiddenGames, SteamStore,
+    WindowsBottle,
 };
 use irori_ui::i18n::{t, t_args};
 use irori_ui::style::KeyboardFocusable as _;
@@ -69,6 +70,12 @@ pub fn steam_client_library_state(cx: &App) -> Option<ClientLibraryState> {
 /// Steam store.
 pub fn steam_hidden_games(cx: &App) -> Option<SteamHiddenGames> {
     steam_store(cx).map(|s| s.hidden_games())
+}
+
+/// The Windows Steam bottle state for the Steam card; `None` without the
+/// Steam store or while no bottle is configured.
+pub fn windows_bottle_state(cx: &App) -> Option<WindowsBottle> {
+    steam_store(cx).and_then(|s| s.windows_bottle())
 }
 
 /// What the Steam card says about the games hidden in Steam: how many stay

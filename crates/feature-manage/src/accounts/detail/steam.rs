@@ -371,6 +371,94 @@ impl AccountsView {
             .filter(|s| s.steam_found)
             .map(|s| crate::steam_library::render_section(s, reading, cx));
 
+        // Windows Steam bottle card (macOS): missing bottle, installer, or
+        // ready status with 1-click recovery. Hidden while no bottle is
+        // configured.
+        let bottle_card: Option<AnyElement> = card_data.steam_bottle.clone().and_then(|bottle| {
+            let name = bottle.bottle.clone();
+            let dir = bottle.dir.to_string_lossy().into_owned();
+            let text =
+                |key: &str| t_args(key, &[("bottle", name.as_str()), ("path", dir.as_str())]);
+            let body: AnyElement = match crate::accounts::steam_bottle_action(Some(bottle)) {
+                crate::accounts::SteamBottleAction::Hidden => return None,
+                crate::accounts::SteamBottleAction::CreateBottle => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(text("manage.onboarding.sources.windows_steam.missing")),
+                    )
+                    .child({
+                        #[cfg(target_os = "macos")]
+                        {
+                            Button::new("steam-bottle-open-crossover")
+                                .debug_selector(|| "steam-bottle-open-crossover".into())
+                                .small()
+                                .outline()
+                                .rounded(PILL)
+                                .icon(IconName::FolderOpen)
+                                .label(t(
+                                    "manage.onboarding.sources.windows_steam.open_crossover_action",
+                                ))
+                                .on_click(|_, window, cx| {
+                                    crate::accounts::open_crossover_for_bottle(window, cx)
+                                })
+                                .into_any_element()
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            div().into_any_element()
+                        }
+                    })
+                    .into_any_element(),
+                crate::accounts::SteamBottleAction::Install => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_xs().text_color(muted).child(text(
+                        "manage.onboarding.sources.windows_steam.unprovisioned",
+                    )))
+                    .child(
+                        Button::new("steam-bottle-install")
+                            .debug_selector(|| "steam-bottle-install".into())
+                            .small()
+                            .primary()
+                            .rounded(PILL)
+                            .icon(IconName::Download)
+                            .label(t("manage.onboarding.sources.windows_steam.install_action"))
+                            .on_click(|_, window, cx| {
+                                crate::accounts::provision_windows_steam_one_click(window, cx)
+                            })
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+                crate::accounts::SteamBottleAction::Ready => div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(text("manage.onboarding.sources.windows_steam.ready"))
+                    .into_any_element(),
+            };
+            Some(
+                card(cx)
+                    .id("store-windows-steam-bottle")
+                    .debug_selector(|| "store-windows-steam-bottle".into())
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(muted)
+                            .child(t("manage.onboarding.sources.windows_steam.title")),
+                    )
+                    .child(body)
+                    .into_any_element(),
+            )
+        });
+
         v_flex()
             .w_full()
             .gap_4()
@@ -381,7 +469,8 @@ impl AccountsView {
                     .items_start()
                     .gap_4()
                     .child(div().flex_1().min_w(rems(20.)).child(steam_accounts_card))
-                    .child(div().flex_1().min_w(rems(17.)).child(steam_folder_card)),
+                    .child(div().flex_1().min_w(rems(17.)).child(steam_folder_card))
+                    .children(bottle_card.map(|c| div().flex_1().min_w(rems(17.)).child(c))),
             )
             .child(
                 card(cx)

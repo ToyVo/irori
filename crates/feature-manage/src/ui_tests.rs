@@ -2585,6 +2585,185 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
 }
 
 #[gpui_kit::test]
+fn onboarding_step2_offers_windows_steam_install_for_unprovisioned_bottle(cx: &mut TestAppContext) {
+    use irori_core::{AppSettings, EventBus};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bottle = dir
+        .path()
+        .join("Bottles/GameBottle/drive_c/Program Files (x86)/Steam");
+    std::fs::create_dir_all(bottle.join("steamapps")).expect("mkdir");
+    // No steam.exe: the bottle exists but Windows Steam is not installed.
+    let steam = dir.path().join("Steam");
+    std::fs::create_dir_all(steam.join("steamapps")).expect("mkdir");
+    let data = steam.join("irori");
+    let app = Arc::new(AppSettings {
+        irori_windows_steam_bottle: "GameBottle".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    let dead = "http://127.0.0.1:9".to_string();
+    let store = irori_steam::SteamStore::with_layout(
+        EventBus::new(),
+        Arc::new(move || app.clone()),
+        steam,
+        &data,
+        irori_steam_api::Endpoints {
+            api: dead.clone(),
+            store: dead.clone(),
+            login: dead.clone(),
+            assets: dead,
+        },
+    );
+    let registered: DynStore = store.clone();
+    setup_with(cx, move || vec![registered]);
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx).settings.update_app(|s| {
+            s.irori_windows_steam_bottle = "GameBottle".to_string();
+            s.crossover_bottles_path = dir.path().join("Bottles").to_string_lossy().into_owned();
+        });
+    });
+    cx.update(|cx| crate::install_steam_library_store(store.clone(), cx));
+    // The store scans on the backend's own runtime; wait for the bottle
+    // state before opening the onboarding flow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.windows_bottle().is_none() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        store.windows_bottle(),
+        Some(irori_steam::WindowsBottle {
+            bottle: "GameBottle".to_string(),
+            dir: dir.path().join("Bottles/GameBottle"),
+            found: true,
+            provisioned: false,
+        }),
+        "bottle found but not provisioned"
+    );
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1000.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(false, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    click(&mut vcx, "onboarding-next");
+    assert!(
+        vcx.debug_bounds("onboarding-steam-bottle-install")
+            .is_some(),
+        "unprovisioned bottle offers 1-click Install Windows Steam"
+    );
+    assert!(
+        vcx.debug_bounds("onboarding-steam-bottle-crossover")
+            .is_none(),
+        "no create-bottle button when the bottle exists"
+    );
+    // Restore shared test settings for parallel tests.
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx).settings.update_app(|s| {
+            s.irori_windows_steam_bottle.clear();
+            s.crossover_bottles_path.clear();
+        });
+    });
+}
+
+/// Outside macOS there is no CrossOver.app to open: the onboarding card
+/// explains the missing bottle without offering to open it.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn onboarding_hides_crossover_opener_off_macos(cx: &mut TestAppContext) {
+    use irori_core::{AppSettings, EventBus};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    // No Bottles dir at all: the bottle is missing.
+    let steam = dir.path().join("Steam");
+    std::fs::create_dir_all(steam.join("steamapps")).expect("mkdir");
+    let data = steam.join("irori");
+    let app = Arc::new(AppSettings {
+        irori_windows_steam_bottle: "GameBottle".to_string(),
+        crossover_bottles_path: dir.path().join("Bottles").to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    let dead = "http://127.0.0.1:9".to_string();
+    let store = irori_steam::SteamStore::with_layout(
+        EventBus::new(),
+        Arc::new(move || app.clone()),
+        steam,
+        &data,
+        irori_steam_api::Endpoints {
+            api: dead.clone(),
+            store: dead.clone(),
+            login: dead.clone(),
+            assets: dead,
+        },
+    );
+    let registered: DynStore = store.clone();
+    setup_with(cx, move |_| vec![registered]);
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx).settings.update_app(|s| {
+            s.irori_windows_steam_bottle = "GameBottle".to_string();
+            s.crossover_bottles_path = dir.path().join("Bottles").to_string_lossy().into_owned();
+        });
+    });
+    cx.update(|cx| crate::install_steam_library_store(store.clone(), cx));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.windows_bottle().is_none() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        store.windows_bottle().map(|b| b.found),
+        Some(false),
+        "bottle dir is missing"
+    );
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1000.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(false, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    click(&mut vcx, "onboarding-next");
+    assert!(
+        vcx.debug_bounds("onboarding-steam-bottle-crossover")
+            .is_none(),
+        "no CrossOver opener outside macOS"
+    );
+    // Restore shared test settings for parallel tests.
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx).settings.update_app(|s| {
+            s.irori_windows_steam_bottle.clear();
+            s.crossover_bottles_path.clear();
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn onboarding_step2_supports_steam_opt_in_and_store_disconnect(cx: &mut TestAppContext) {
     setup_with(cx, || {
         vec![

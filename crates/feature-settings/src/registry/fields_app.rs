@@ -514,6 +514,17 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
     .tooltip("settings.field.default_steam_path.tip")
     .keywords(&["steam", "proton", "path"]),
     app(
+        "iroriWindowsSteamBottle",
+        "settings.field.windows_steam_bottle.label",
+        Advanced,
+        "settings.group.wine",
+        Text(TextKind::Plain),
+    )
+    .help("settings.field.windows_steam_bottle.help")
+    .tooltip("settings.field.windows_steam_bottle.tip")
+    .placeholder(Key("settings.field.windows_steam_bottle.placeholder"))
+    .keywords(&["windows", "steam", "bottle", "compat", "mac"]),
+    app(
         "iroriProtonCpuLevel",
         "settings.field.proton_cpu_level.label",
         Advanced,

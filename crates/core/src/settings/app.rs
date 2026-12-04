@@ -217,6 +217,12 @@ pub struct AppSettings {
     /// Steam in onboarding, Stores, or Accounts. Irori-only.
     #[serde(rename = "iroriSteamLocal")]
     pub steam_local: bool,
+    /// macOS: the CrossOver bottle holding a Windows Steam install whose
+    /// `steamapps` Irori scans alongside the Mac client's
+    /// (`iroriWindowsSteamBottle`). Empty (the default) turns bottle
+    /// scanning off. Irori-only.
+    #[serde(rename = "iroriWindowsSteamBottle")]
+    pub irori_windows_steam_bottle: String,
     /// UI language code ("en", "de", …).
     #[serde(rename = "uiLanguage")]
     pub ui_language: String,
@@ -562,6 +568,7 @@ impl Default for AppSettings {
             xbox: false,
             xbox_market: String::new(),
             steam_local: true,
+            irori_windows_steam_bottle: String::new(),
             ui_language: "en".into(),
             ui: UiPrefs::default(),
         }

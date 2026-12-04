@@ -52,6 +52,7 @@ fn steam_local_sentinel_is_not_treated_as_signed_in() {
         installed: 0,
         disabled: false,
         steam_local: true,
+        steam_bottle: None,
         expired: None,
         local: !runner.has_account(),
         accounts,

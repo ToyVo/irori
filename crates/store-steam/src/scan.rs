@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use irori_core::settings::AppSettings;
 use irori_runtime::vdf::{self, Vdf};
 
 /// An app the Steam client installed.
@@ -224,6 +225,34 @@ fn is_elf_file(path: &Path) -> bool {
     file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
 }
 
+/// A Windows Steam install the bottle scan found: the bottle exists and
+/// whether its Steam client is installed.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BottleScan {
+    pub dirs: Vec<PathBuf>,
+    pub found: bool,
+    pub ready: bool,
+}
+
+/// Locate the configured CrossOver bottle's Windows Steam install, if any:
+/// the install folders, whether the bottle exists, and whether its Steam
+/// client is installed. Blocking filesystem reads.
+pub(crate) fn scan_bottle(app: &AppSettings) -> BottleScan {
+    let name = app.irori_windows_steam_bottle.trim();
+    if name.is_empty() {
+        return BottleScan::default();
+    }
+    let root = irori_runtime::locations::crossover_bottles_dir(app).join(name);
+    let found = root.is_dir();
+    let dirs: Vec<PathBuf> = ["Program Files (x86)/Steam", "Program Files/Steam"]
+        .iter()
+        .map(|program| root.join("drive_c").join(program))
+        .filter(|steam| steam.join("steamapps").is_dir())
+        .collect();
+    let ready = dirs.iter().any(|steam| steam.join("steam.exe").is_file());
+    BottleScan { dirs, found, ready }
+}
+
 /// The Steam installs whose libraries hold this computer's Steam games:
 /// `steam_dir` (the one Irori uses), then on Linux every other Steam under
 /// `home` that lists its libraries. The Steam that runs may not be the one
@@ -396,7 +425,11 @@ pub(crate) fn most_recent_steamid(steam_dir: &Path) -> Option<String> {
         let recent = user
             .get("MostRecent")
             .and_then(vdf::Vdf::as_str)
-            .is_some_and(|v| v.trim() == "1");
+            .is_some_and(|v| v.trim() == "1")
+            || user
+                .get("AutoLogin")
+                .and_then(vdf::Vdf::as_str)
+                .is_some_and(|v| v.trim() == "1");
         recent.then(|| valid_id(steamid)).flatten()
     }) {
         return Some(id);

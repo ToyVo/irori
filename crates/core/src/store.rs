@@ -222,6 +222,13 @@ pub trait Store: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Provision this store's helper install (Windows Steam into a compat
+    /// bottle); default: no helper to provision. Returns whether anything
+    /// new became available, so callers know to rebuild the library.
+    async fn provision_windows_steam(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Every account: the signed-in ones, and signed-out ones that games
     /// installed with them still belong to. Stores with one login list
     /// [`Store::user`].

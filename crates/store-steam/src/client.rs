@@ -16,6 +16,40 @@ use parking_lot::Mutex;
 /// Flatpak Steam's application ID.
 const FLATPAK_ID: &str = "com.valvesoftware.Steam";
 
+/// A Windows Steam client call inside a compat bottle: `[runner...]
+/// steam.exe <args...>`, with the prepared launch environment applied.
+/// `runner` is the Wine layer's program and verb
+/// ([`irori_runtime::LaunchPreview::runner`]).
+pub(crate) fn bottle_steam_command(
+    runner: &[String],
+    steam_exe: &Path,
+    args: &[String],
+    env: &irori_runtime::LaunchPreview,
+) -> CommandSpec {
+    let mut argv: Vec<String> = runner.to_vec();
+    argv.push(steam_exe.to_string_lossy().into_owned());
+    argv.extend(args.iter().cloned());
+    let program = argv.remove(0);
+    CommandSpec::new(program)
+        .args(argv)
+        .envs(env.env.iter().cloned())
+        .wrapped(&env.wrappers)
+        .cwd(steam_exe.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+/// Launch a game through the bottle's Windows Steam:
+/// `steam.exe -applaunch <id> <user args>`.
+pub(crate) fn bottle_applaunch_command(
+    steam_exe: &Path,
+    app_id: &str,
+    args: &[String],
+    env: &irori_runtime::LaunchPreview,
+) -> CommandSpec {
+    let mut full = vec!["-applaunch".to_string(), app_id.to_string()];
+    full.extend(args.iter().cloned());
+    bottle_steam_command(&env.runner, steam_exe, &full, env)
+}
+
 /// The command that hands `url` to the program registered for it. Inside a
 /// Flatpak the host's `xdg-open` takes it, so Steam gets the link without
 /// the portal asking which program should open it.
@@ -129,15 +163,24 @@ pub(crate) async fn steam_program(steam_dir: &Path) -> Option<CommandSpec> {
     let candidates: Vec<PathBuf> = if cfg!(windows) {
         vec![steam_dir.join("steam.exe")]
     } else {
-        vec![
-            PathBuf::from("/Applications/Steam.app/Contents/MacOS/steam_osx"),
-            irori_core::paths::expand_home("~/Applications/Steam.app/Contents/MacOS/steam_osx"),
-        ]
+        macos_candidates(steam_dir)
     };
     candidates
         .into_iter()
         .find(|p| p.is_file())
         .map(CommandSpec::new)
+}
+
+/// Where the Steam program lives on macOS, best first: the app bundle of
+/// the install Irori manages (newer self-updated clients live there rather
+/// than in /Applications, and `-shutdown` must signal the running install,
+/// not a stale copy), then the usual locations.
+fn macos_candidates(steam_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        steam_dir.join("Steam.AppBundle/Steam/Contents/MacOS/steam_osx"),
+        PathBuf::from("/Applications/Steam.app/Contents/MacOS/steam_osx"),
+        irori_core::paths::expand_home("~/Applications/Steam.app/Contents/MacOS/steam_osx"),
+    ]
 }
 
 /// The arguments a Steam game gets: the game's launch options in Irori, then
@@ -399,6 +442,20 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(game_args("-x 'two words'", &[], false), ["-x", "two words"]);
         }
+    }
+
+    #[test]
+    fn managed_bundle_wins_over_applications_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("Steam.AppBundle/Steam/Contents/MacOS");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("steam_osx"), "").unwrap();
+        let first = macos_candidates(dir.path()).remove(0);
+        assert_eq!(first, managed.join("steam_osx"));
+        // Without the managed bundle the fallbacks still apply.
+        let plain = macos_candidates(Path::new("/nonexistent-steam"));
+        assert_eq!(plain.len(), 3);
+        assert!(plain[0].ends_with("Steam.AppBundle/Steam/Contents/MacOS/steam_osx"));
     }
 
     #[test]

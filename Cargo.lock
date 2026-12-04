@@ -6090,6 +6090,7 @@ dependencies = [
  "irori-steam-api",
  "notify",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "sysinfo 0.39.6",

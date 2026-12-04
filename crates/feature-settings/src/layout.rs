@@ -354,6 +354,7 @@ fn advanced_subtab(path: &str) -> Option<&'static str> {
         | "defaultWinePrefixDir"
         | "iroriCrossoverBottlesPath"
         | "defaultSteamPath"
+        | "iroriWindowsSteamBottle"
         | "iroriProtonCpuLevel"
         | "showValveProton"
         | "action.open-windows-files"

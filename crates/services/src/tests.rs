@@ -2461,6 +2461,122 @@ fn disconnect_store_clears_store_window_cookies_and_disables_steam_local() {
     assert!(steam_active.load(Ordering::Relaxed) >= 1);
 }
 
+#[test]
+fn provision_windows_steam_routes_to_the_steam_store() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ProvisionStore {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[irori_core::async_trait]
+    impl irori_core::Store for ProvisionStore {
+        fn runner(&self) -> Runner {
+            Runner::Steam
+        }
+        async fn init(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn user(&self) -> Option<irori_core::UserInfo> {
+            None
+        }
+        fn login_flow(&self) -> irori_core::LoginFlow {
+            irori_core::LoginFlow::None
+        }
+        async fn login(&self, _: &str) -> anyhow::Result<irori_core::UserInfo> {
+            anyhow::bail!("unused")
+        }
+        async fn logout(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn provision_windows_steam(&self) -> anyhow::Result<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        async fn refresh(&self, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn games(&self) -> Vec<Arc<irori_core::GameInfo>> {
+            Vec::new()
+        }
+        fn game(&self, _: &str) -> Option<Arc<irori_core::GameInfo>> {
+            None
+        }
+        async fn extra_info(&self, _: &str) -> anyhow::Result<irori_core::ExtraInfo> {
+            Ok(irori_core::ExtraInfo::default())
+        }
+        async fn install_info(
+            &self,
+            _: &str,
+            _: irori_core::InstallPlatform,
+            _: &irori_core::InstallInfoQuery,
+        ) -> anyhow::Result<irori_core::InstallInfo> {
+            anyhow::bail!("unused")
+        }
+        async fn updatable_games(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn install(
+            &self,
+            _: &str,
+            _: &irori_core::InstallRequest,
+            _: irori_core::OpContext,
+        ) -> anyhow::Result<irori_core::Outcome> {
+            anyhow::bail!("unused")
+        }
+        async fn update(
+            &self,
+            _: &str,
+            _: &irori_core::UpdateRequest,
+            _: irori_core::OpContext,
+        ) -> anyhow::Result<irori_core::Outcome> {
+            anyhow::bail!("unused")
+        }
+        async fn repair(
+            &self,
+            _: &str,
+            _: irori_core::OpContext,
+        ) -> anyhow::Result<irori_core::Outcome> {
+            anyhow::bail!("unused")
+        }
+        async fn uninstall(&self, _: &str, _: irori_core::RemoveArgs) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        async fn import(
+            &self,
+            _: &str,
+            _: &std::path::Path,
+            _: irori_core::InstallPlatform,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        async fn set_install_path(&self, _: &str, _: &std::path::Path) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        async fn launch(
+            &self,
+            _: &str,
+            _: &irori_core::LaunchRequest,
+            _: irori_core::OpContext,
+        ) -> anyhow::Result<irori_core::LaunchPlan> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let steam_store: irori_core::DynStore = Arc::new(ProvisionStore {
+        calls: calls.clone(),
+    });
+    let b = Backend::start_headless(move |_, _| vec![steam_store]).unwrap();
+    let rt = b.runtime();
+    assert!(rt.block_on(b.provision_windows_steam()).unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Without any Steam store there is nothing to provision.
+    let b = Backend::start_headless(|_, _| Vec::new()).unwrap();
+    let rt = b.runtime();
+    assert!(!rt.block_on(b.provision_windows_steam()).unwrap());
+}
+
 #[cfg(unix)]
 fn setup_windows_file_backend(
     app_name: &str,

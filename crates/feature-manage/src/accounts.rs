@@ -54,8 +54,10 @@ mod xbox_rows;
 
 use importers::{ExternalLauncher, ImporterProbe};
 pub(crate) use model::{
-    AccountSection, AccountsHeaderState, SourceSelection, StoreCard, classify_card,
-    connect_steam_one_click, connected_summary_text, set_store_enabled, store_cards, store_icon,
+    AccountSection, AccountsHeaderState, SourceSelection, SteamBottleAction, StoreCard,
+    classify_card, connect_steam_one_click, connected_summary_text, open_crossover_for_bottle,
+    provision_windows_steam_one_click, set_store_enabled, steam_bottle_action, store_cards,
+    store_icon,
 };
 
 /// Master-Detail Stores & Accounts hub view.

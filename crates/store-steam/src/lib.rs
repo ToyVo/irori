@@ -43,11 +43,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use irori_core::process::CommandSpec;
 use irori_core::{
     ClientAction, Event, EventBus, ExtraInfo, GameId, GameInfo, InstallInfo, InstallInfoQuery,
     InstallPlatform, InstallRequest, LaunchPlan, LaunchRequest, LoginFlow, MAIN_ACCOUNT, OpContext,
     Outcome, Paths, RemoveArgs, Runner, SessionExpired, SettingsFn, Store, StoreAccount,
-    UpdateRequest, UserInfo,
+    UpdateRequest, UserInfo, WineKind,
 };
 use irori_steam_api::{Client, Endpoints};
 use parking_lot::{Mutex, RwLock};
@@ -89,12 +90,41 @@ struct Library {
     by_app: HashMap<String, Arc<GameInfo>>,
     /// Manifest of each installed game, by app ID.
     manifests: HashMap<String, PathBuf>,
+    /// Installed games whose manifest came from the Windows Steam bottle.
+    bottle_apps: HashSet<String>,
+    /// The configured bottle exists on this computer.
+    bottle_found: bool,
+    /// The bottle's Windows Steam client is installed.
+    bottle_ready: bool,
     /// Installed games Steam runs as Windows builds through Proton.
     windows_builds: HashSet<String>,
     /// Games Steam's cache has no cover for.
     missing_art: Vec<String>,
     /// Irori could read which games are hidden in Steam.
     hidden_known: bool,
+}
+
+impl Library {
+    /// Whether `app_name` is installed in the Windows Steam bottle
+    /// rather than the Mac client.
+    fn is_bottle_game(&self, app_name: &str) -> bool {
+        self.bottle_apps.contains(app_name)
+    }
+}
+
+/// What Irori knows about the Windows Steam bottle, for the Steam card.
+/// `None` (via [`SteamStore::windows_bottle`]) while no bottle is
+/// configured.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowsBottle {
+    /// The configured CrossOver bottle name.
+    pub bottle: String,
+    /// Where Irori looks for that bottle.
+    pub dir: PathBuf,
+    /// The bottle exists on this computer.
+    pub found: bool,
+    /// Its Windows Steam client is installed.
+    pub provisioned: bool,
 }
 
 /// What Irori knows about the games hidden in Steam, for the Steam card.
@@ -249,6 +279,15 @@ impl SteamStore {
     /// enabled (`iroriSteamLocal`).
     pub(crate) fn local_enabled(&self) -> bool {
         (self.settings)().steam_local
+    }
+
+    /// Whether a Windows Steam bottle is configured
+    /// (`iroriWindowsSteamBottle` names a bottle).
+    pub(crate) fn bottle_configured(&self) -> bool {
+        !(self.settings)()
+            .irori_windows_steam_bottle
+            .trim()
+            .is_empty()
     }
 
     /// Steam's folder: the "Steam path" setting, Flatpak Steam, or the
@@ -479,11 +518,17 @@ impl SteamStore {
     /// Re-read Steam's files and publish the installed games together with
     /// the accounts'. Reports whether the library changed.
     async fn scan(&self) -> Result<bool> {
-        if !self.local_enabled() && !self.has_account() {
-            return Ok(self.publish(false, &[], &HashMap::new(), None));
+        let settings = (self.settings)();
+        if !settings.steam_local && !self.has_account() && !self.bottle_configured() {
+            return Ok(self.publish(
+                false,
+                &[],
+                &HashMap::new(),
+                None,
+                &scan::BottleScan::default(),
+            ));
         }
         let dir = self.steam_dir();
-        let local_enabled = self.local_enabled();
         let installs = self.steam_installs();
         let account_games = self.merged_account_games();
         let client = self.client_games();
@@ -493,53 +538,65 @@ impl SteamStore {
             .iter()
             .map(|s| s.session.steamid.clone())
             .collect();
-        let (found, apps, art, hidden, local_users) = tokio::task::spawn_blocking(move || {
-            let local_users: HashMap<String, LocalSteamUser> =
-                compat::login_switch::local_users(&dir)
-                    .into_iter()
-                    .map(|u| (u.steamid.clone(), u))
-                    .collect();
-            if !local_enabled {
-                return (false, Vec::new(), HashMap::new(), None, local_users);
-            }
-            let found = dir.join("steamapps").is_dir();
-            let hidden = if steamids.is_empty() {
-                hidden::user_dir(&dir, None).and_then(|u| hidden::hidden_apps(&u))
-            } else {
-                let mut combined: Option<HashSet<String>> = None;
-                for sid in &steamids {
-                    if let Some(u) = hidden::user_dir(&dir, Some(sid))
-                        && let Some(set) = hidden::hidden_apps(&u)
-                    {
-                        combined.get_or_insert_with(HashSet::new).extend(set);
-                    }
+        let (found, apps, art, hidden, local_users, bottle) =
+            tokio::task::spawn_blocking(move || {
+                let local_enabled = settings.steam_local;
+                let bottle = scan::scan_bottle(&settings);
+                let local_users: HashMap<String, LocalSteamUser> =
+                    compat::login_switch::local_users(&dir)
+                        .into_iter()
+                        .map(|u| (u.steamid.clone(), u))
+                        .collect();
+                if !local_enabled && bottle.dirs.is_empty() {
+                    return (false, Vec::new(), HashMap::new(), None, local_users, bottle);
                 }
-                combined
-            };
-            let apps = scan::installed_apps(&installs);
-            let ids = apps
-                .iter()
-                .map(|a| a.app_id.as_str())
-                .chain(account_games.iter().map(|g| g.app_id.as_str()))
-                .chain(client.games.iter().map(|g| g.app_id.as_str()));
-            let art: HashMap<String, LocalArt> = ids
-                .map(|id| (id.to_string(), scan::local_art(&dir, id)))
-                .collect();
-            (found, apps, art, hidden, local_users)
-        })
-        .await?;
+                let found = dir.join("steamapps").is_dir();
+                let hidden = if steamids.is_empty() {
+                    hidden::user_dir(&dir, None).and_then(|u| hidden::hidden_apps(&u))
+                } else {
+                    let mut combined: Option<HashSet<String>> = None;
+                    for sid in &steamids {
+                        if let Some(u) = hidden::user_dir(&dir, Some(sid))
+                            && let Some(set) = hidden::hidden_apps(&u)
+                        {
+                            combined.get_or_insert_with(HashSet::new).extend(set);
+                        }
+                    }
+                    combined
+                };
+                let apps = if local_enabled {
+                    let mut all = installs;
+                    all.extend(bottle.dirs.iter().cloned());
+                    scan::installed_apps(&all)
+                } else {
+                    // The Mac client is off but a Windows bottle is configured.
+                    scan::installed_apps(&bottle.dirs)
+                };
+                let ids = apps
+                    .iter()
+                    .map(|a| a.app_id.as_str())
+                    .chain(account_games.iter().map(|g| g.app_id.as_str()))
+                    .chain(client.games.iter().map(|g| g.app_id.as_str()));
+                let art: HashMap<String, LocalArt> = ids
+                    .map(|id| (id.to_string(), scan::local_art(&dir, id)))
+                    .collect();
+                (found, apps, art, hidden, local_users, bottle)
+            })
+            .await?;
         *self.local_users.write() = local_users;
-        Ok(self.publish(found, &apps, &art, hidden.as_ref()))
+        Ok(self.publish(found, &apps, &art, hidden.as_ref(), &bottle))
     }
 
     /// Build and keep the library. `hidden` is what Steam's files say the
-    /// user hid, `None` when they couldn't say.
+    /// user hid, `None` when they couldn't say; `bottle` describes the
+    /// configured Windows Steam bottle, if any.
     fn publish(
         &self,
         found: bool,
         apps: &[InstalledApp],
         art: &HashMap<String, LocalArt>,
         hidden: Option<&HashSet<String>>,
+        bottle: &scan::BottleScan,
     ) -> bool {
         let account_games = self.merged_account_games();
         let client = self.client_games();
@@ -553,10 +610,18 @@ impl SteamStore {
         let is_hidden =
             |id: &str| hidden.is_some_and(|h| h.contains(id)) || client_hidden.contains(id);
         let hidden_known = hidden.is_some() || (client.hidden_known && !client.games.is_empty());
+        let bottle_apps: HashSet<String> = apps
+            .iter()
+            .filter(|a| bottle.dirs.iter().any(|d| a.manifest.starts_with(d)))
+            .map(|a| a.app_id.clone())
+            .collect();
         let mut games: Vec<Arc<GameInfo>> = apps
             .iter()
             .map(|a| {
                 let mut game = entries::installed(a, art.get(&a.app_id), remote.get(&a.app_id));
+                if bottle_apps.contains(&a.app_id) {
+                    game.platforms = vec![InstallPlatform::Windows];
+                }
                 game.store_hidden = is_hidden(&a.app_id);
                 Arc::new(game)
             })
@@ -585,6 +650,8 @@ impl SteamStore {
             let old = self.library.read();
             old.found != found
                 || old.hidden_known != hidden_known
+                || old.bottle_found != bottle.found
+                || old.bottle_ready != bottle.ready
                 || old.games.len() != games.len()
                 || old
                     .games
@@ -611,6 +678,9 @@ impl SteamStore {
             by_app,
             manifests,
             windows_builds,
+            bottle_apps,
+            bottle_found: bottle.found,
+            bottle_ready: bottle.ready,
             missing_art,
             hidden_known,
         });
@@ -627,6 +697,26 @@ impl SteamStore {
             signed_in: self.has_account(),
             steam_found: library.found,
         }
+    }
+
+    /// The configured Windows Steam bottle, if any: whether its folder
+    /// exists and whether its Steam client is installed. Reads memory only.
+    pub fn windows_bottle(&self) -> Option<WindowsBottle> {
+        let bottle = (self.settings)()
+            .irori_windows_steam_bottle
+            .trim()
+            .to_string();
+        if bottle.is_empty() {
+            return None;
+        }
+        let dir = irori_runtime::locations::crossover_bottles_dir(&(self.settings)()).join(&bottle);
+        let library = self.library.read();
+        Some(WindowsBottle {
+            bottle,
+            dir,
+            found: library.bottle_found,
+            provisioned: library.bottle_ready,
+        })
     }
 
     /// Refresh one Steam account slot, updating its saved cache and tracking
@@ -1006,6 +1096,158 @@ impl SteamStore {
             .await
             .context("Steam didn't open")
     }
+
+    /// Launch a bottle-installed game through the bottle's Windows Steam.
+    /// The Mac client's account switching is skipped: the bottle client
+    /// owns its own session.
+    async fn launch_bottle(
+        &self,
+        app_name: &str,
+        game: &GameInfo,
+        request: &LaunchRequest,
+    ) -> Result<LaunchPlan> {
+        let app = (self.settings)();
+        let bottle_name = app.irori_windows_steam_bottle.trim().to_string();
+        if bottle_name.is_empty() {
+            bail!(
+                "{} is a Windows install with no bottle configured. Point Irori at its CrossOver bottle first.",
+                game.title
+            );
+        }
+        let bottle_root = irori_runtime::locations::crossover_bottles_dir(&app).join(&bottle_name);
+        let (bottle_steam, signed_in) = tokio::task::spawn_blocking(move || {
+            let found = compat::provision::find_installed_steam(&bottle_root);
+            let signed_in = found.as_ref().is_some_and(|p| {
+                p.steam_exe
+                    .parent()
+                    .is_some_and(|dir| dir.join("config/loginusers.vdf").is_file())
+            });
+            (found, signed_in)
+        })
+        .await?;
+        let Some(bottle_steam) = bottle_steam else {
+            bail!(
+                "Windows Steam is not installed in CrossOver bottle \"{bottle_name}\". Install it from Stores > Steam first."
+            );
+        };
+        if !signed_in {
+            bail!(
+                "Sign in to the Windows Steam client in CrossOver bottle \"{bottle_name}\" once, then launch again."
+            );
+        }
+        // The bottle is the prefix: Steam lives in it, whatever the
+        // game's own prefix setting says.
+        let mut settings = request.settings.clone();
+        settings.wine_prefix = compat::provision::bottle_root_of(&bottle_steam.steam_exe)
+            .to_string_lossy()
+            .into_owned();
+        let id = GameId::new(Runner::Steam, app_name);
+        let target = irori_runtime::Target {
+            id: &id,
+            game,
+            platform: InstallPlatform::Windows,
+        };
+        let preview = irori_runtime::preview_launch(&app, &settings, target).await?;
+        let args = client::game_args(&request.settings.launcher_args, &request.extra_args, true);
+        let command =
+            client::bottle_applaunch_command(&bottle_steam.steam_exe, app_name, &args, &preview);
+        let command = self
+            .opener
+            .hand_over(vec![command])
+            .await
+            .context("Windows Steam didn't open")?;
+        client::log_handover(&request.log_file, &command).await;
+        let (manifest, install_path) = {
+            let library = self.library.read();
+            (
+                library.manifests.get(app_name).cloned().unwrap_or_default(),
+                game.install.as_ref().map(|i| i.install_path.clone()),
+            )
+        };
+        Ok(LaunchPlan {
+            command: client::handed_over(),
+            track_wineserver: false,
+            watch: Some(Arc::new(
+                watch::SteamGameWatch::new(
+                    game.app_name.to_string(),
+                    install_path.unwrap_or_default(),
+                    manifest,
+                )
+                .with_active_counter(self.active_watches.clone()),
+            )),
+        })
+    }
+
+    /// Bottle-client command for Install/Uninstall/Verify: `Some` when the
+    /// game is bottle-installed, or is installed nowhere while a bottle
+    /// client is ready. `None` hands it to the Mac client as before.
+    async fn bottle_client_command(
+        &self,
+        app_name: &str,
+        action: &ClientAction,
+    ) -> Result<Option<CommandSpec>> {
+        let link = match action {
+            ClientAction::Install => ClientLink::Install,
+            ClientAction::Uninstall => ClientLink::Uninstall,
+            ClientAction::Verify => ClientLink::Verify,
+            ClientAction::Show => return Ok(None),
+        };
+        let installed_mac = {
+            let library = self.library.read();
+            !library.is_bottle_game(app_name)
+                && library.by_app.get(app_name).is_some_and(|g| g.is_installed)
+        };
+        if installed_mac {
+            return Ok(None);
+        }
+        let app = (self.settings)();
+        let bottle_name = app.irori_windows_steam_bottle.trim().to_string();
+        if bottle_name.is_empty() {
+            return Ok(None);
+        }
+        let bottle_root = irori_runtime::locations::crossover_bottles_dir(&app).join(&bottle_name);
+        let steam_exe = tokio::task::spawn_blocking(move || {
+            compat::provision::find_installed_steam(&bottle_root).map(|w| w.steam_exe)
+        })
+        .await?;
+        let Some(steam_exe) = steam_exe else {
+            return Ok(None);
+        };
+        // The bottle is the prefix, whatever the game settings say.
+        let mut settings = app.game.clone();
+        settings.wine_prefix = compat::provision::bottle_root_of(&steam_exe)
+            .to_string_lossy()
+            .into_owned();
+        let wine = match irori_runtime::resolve_wine(&app, &settings, &OpContext::detached(), false)
+            .await
+        {
+            Ok(wine) => wine,
+            Err(e) => {
+                tracing::debug!("no Wine for the bottle client: {e:#}");
+                return Ok(None);
+            }
+        };
+        let url = link.url(app_name);
+        // CrossOver finds its bottle through CX_BOTTLE, plain Wine through
+        // WINEPREFIX — the same split the runtime's env composition uses.
+        let mut command = CommandSpec::new(&wine.bin).arg(&steam_exe).arg(url).cwd(
+            steam_exe
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        );
+        if wine.kind == WineKind::Crossover {
+            command = command.env("CX_BOTTLE", &bottle_name).env(
+                "CX_BOTTLE_PATH",
+                irori_runtime::locations::crossover_bottles_dir(&app)
+                    .display()
+                    .to_string(),
+            );
+        } else {
+            command = command.env("WINEPREFIX", settings.wine_prefix);
+        }
+        Ok(Some(command))
+    }
 }
 
 #[async_trait]
@@ -1378,6 +1620,38 @@ impl Store for SteamStore {
         Ok(())
     }
 
+    /// Install Windows Steam into the configured bottle (downloading it
+    /// when needed). Returns whether the bottle newly became ready, so
+    /// the caller knows to rebuild the library.
+    async fn provision_windows_steam(&self) -> Result<bool> {
+        let app = (self.settings)();
+        let bottle = app.irori_windows_steam_bottle.trim().to_string();
+        if bottle.is_empty() {
+            bail!("Point Irori at a CrossOver bottle in Settings first.");
+        }
+        let bottle_root = irori_runtime::locations::crossover_bottles_dir(&app).join(&bottle);
+        let mut settings = app.game.clone();
+        settings.wine_prefix = bottle_root.to_string_lossy().into_owned();
+        let wine = irori_runtime::resolve_wine(&app, &settings, &OpContext::detached(), false)
+            .await
+            .context("Pick a Wine build in Settings > Wine first.")?;
+        let was_missing = tokio::task::spawn_blocking({
+            let bottle_root = bottle_root.clone();
+            move || compat::provision::find_installed_steam(&bottle_root).is_none()
+        })
+        .await?;
+        compat::provision::ensure_windows_steam(
+            &bottle_root,
+            &self.files.cache_root,
+            Path::new(&wine.bin),
+            &bottle_root,
+            compat::provision::INSTALLER_URL,
+            &compat::provision::SystemRunner,
+        )
+        .await?;
+        Ok(was_missing)
+    }
+
     /// Reads Steam's files again and, when signed in, each account's games
     /// (every [`LIBRARY_MAX_AGE`], or now when `full`). The installed games
     /// are published even when Steam can't be reached.
@@ -1516,6 +1790,9 @@ impl Store for SteamStore {
         if !game.is_installed {
             bail!("{} isn't installed. Install it in Steam first.", game.title);
         }
+        if self.library.read().is_bottle_game(app_name) {
+            return self.launch_bottle(app_name, &game, request).await;
+        }
         let (manifest, windows_build) = {
             let library = self.library.read();
             (
@@ -1566,7 +1843,18 @@ impl Store for SteamStore {
     }
 
     /// Opens the matching `steam://` link; Steam asks the user itself.
+    /// Bottle games — and uninstalled games while a bottle is ready — go
+    /// through the bottle's Windows Steam instead of the Mac client.
     async fn client_action(&self, app_name: &str, action: ClientAction) -> Result<()> {
+        if !matches!(action, ClientAction::Show)
+            && let Some(command) = self.bottle_client_command(app_name, &action).await?
+        {
+            self.opener
+                .hand_over(vec![command])
+                .await
+                .context("Windows Steam didn't open")?;
+            return Ok(());
+        }
         let link = match action {
             ClientAction::Install => ClientLink::Install,
             ClientAction::Uninstall => ClientLink::Uninstall,

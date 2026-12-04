@@ -23,7 +23,10 @@ use super::launchers::{Launcher, import_status};
 use super::{
     ImportState, OnboardingView, import_summary_lines, signed_in_display_name, store_is_signed_in,
 };
-use crate::accounts::{AccountSection, StoreCard, classify_card, set_store_enabled, store_icon};
+use crate::accounts::{
+    AccountSection, SteamBottleAction, StoreCard, classify_card, open_crossover_for_bottle,
+    provision_windows_steam_one_click, set_store_enabled, steam_bottle_action, store_icon,
+};
 use crate::common::backend_op;
 use crate::login::open_login_dialog;
 
@@ -403,7 +406,93 @@ impl OnboardingView {
                     .child(action),
             )
             .child(div().text_xs().text_color(muted).child(detail))
+            .child(Self::steam_bottle_row(card, cx))
             .into_any_element()
+    }
+
+    /// Windows Steam bottle status line + 1-click action for the Steam card.
+    fn steam_bottle_row(card: &StoreCard, cx: &mut Context<Self>) -> AnyElement {
+        let row = |text: SharedString, button: AnyElement| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text),
+                )
+                .child(button)
+                .into_any_element()
+        };
+        match steam_bottle_action(card.steam_bottle.clone()) {
+            SteamBottleAction::Hidden => div().into_any_element(),
+            SteamBottleAction::CreateBottle => {
+                let Some(bottle) = card.steam_bottle.clone() else {
+                    return div().into_any_element();
+                };
+                let path = bottle.dir.to_string_lossy();
+                row(
+                    t_args(
+                        "manage.onboarding.sources.windows_steam.missing",
+                        &[("bottle", bottle.bottle.as_str()), ("path", &*path)],
+                    ),
+                    // The opener launches /Applications/CrossOver.app: macOS only.
+                    {
+                        #[cfg(target_os = "macos")]
+                        {
+                            Button::new("onboarding-steam-bottle-crossover")
+                                .debug_selector(|| "onboarding-steam-bottle-crossover".into())
+                                .small()
+                                .outline()
+                                .label(t(
+                                    "manage.onboarding.sources.windows_steam.open_crossover_action",
+                                ))
+                                .on_click(|_, window, cx| open_crossover_for_bottle(window, cx))
+                                .into_any_element()
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            div().into_any_element()
+                        }
+                    },
+                )
+            }
+            SteamBottleAction::Install => {
+                let Some(bottle) = card.steam_bottle.clone() else {
+                    return div().into_any_element();
+                };
+                let path = bottle.dir.to_string_lossy();
+                row(
+                    t_args(
+                        "manage.onboarding.sources.windows_steam.unprovisioned",
+                        &[("bottle", bottle.bottle.as_str()), ("path", &*path)],
+                    ),
+                    Button::new("onboarding-steam-bottle-install")
+                        .debug_selector(|| "onboarding-steam-bottle-install".into())
+                        .small()
+                        .outline()
+                        .label(t("manage.onboarding.sources.windows_steam.install_action"))
+                        .on_click(|_, window, cx| provision_windows_steam_one_click(window, cx))
+                        .into_any_element(),
+                )
+            }
+            SteamBottleAction::Ready => {
+                let Some(bottle) = card.steam_bottle.clone() else {
+                    return div().into_any_element();
+                };
+                let path = bottle.dir.to_string_lossy();
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t_args(
+                        "manage.onboarding.sources.windows_steam.ready",
+                        &[("bottle", bottle.bottle.as_str()), ("path", &*path)],
+                    ))
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_store_row(

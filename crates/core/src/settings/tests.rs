@@ -305,6 +305,18 @@ fn steam_local_defaults_on_for_legacy_configs_and_round_trips() {
 }
 
 #[test]
+fn windows_steam_bottle_round_trips_and_defaults_off() {
+    let legacy: AppSettings =
+        serde_json::from_str(r#"{}"#).expect("legacy config without the bottle key parses");
+    assert!(legacy.irori_windows_steam_bottle.is_empty());
+    let set: AppSettings = serde_json::from_str(r#"{"iroriWindowsSteamBottle":"GameBottle"}"#)
+        .expect("bottle name parses");
+    assert_eq!(set.irori_windows_steam_bottle, "GameBottle");
+    let serialized = serde_json::to_string(&set).expect("serializes");
+    assert!(serialized.contains(r#""iroriWindowsSteamBottle":"GameBottle""#));
+}
+
+#[test]
 fn a_click_opens_the_drawer_unless_turned_off() {
     assert!(UiPrefs::default().library_open_details_on_select);
     let ui: UiPrefs = serde_json::from_str(r#"{"libraryOpenDetailsOnSelect":false}"#).unwrap();

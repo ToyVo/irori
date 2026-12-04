@@ -1,6 +1,8 @@
 //! Account card classification, status badges, store icons, and summary helpers.
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -241,6 +243,8 @@ pub(crate) struct StoreCard {
     pub disabled: bool,
     /// Steam: whether local detection on this computer is enabled (`iroriSteamLocal`).
     pub steam_local: bool,
+    /// Steam: the Windows Steam bottle state, if a bottle is configured.
+    pub steam_bottle: Option<irori_steam::WindowsBottle>,
     /// The store refused the saved login, with its reason.
     pub expired: Option<String>,
     /// The store reads games installed on this computer; it has no login.
@@ -263,6 +267,26 @@ pub(crate) struct StoreCard {
     pub xbox_live_connected: bool,
 }
 
+/// What the Steam card offers for the Windows bottle: which 1-click
+/// action its state calls for, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteamBottleAction {
+    Hidden,
+    CreateBottle,
+    Install,
+    Ready,
+}
+
+/// The 1-click action the card offers for the bottle state.
+pub(crate) fn steam_bottle_action(bottle: Option<irori_steam::WindowsBottle>) -> SteamBottleAction {
+    match bottle {
+        None => SteamBottleAction::Hidden,
+        Some(b) if !b.found => SteamBottleAction::CreateBottle,
+        Some(b) if !b.provisioned => SteamBottleAction::Install,
+        Some(_) => SteamBottleAction::Ready,
+    }
+}
+
 /// Enable local Steam detection in one click and scan for installed games.
 /// If Steam is not installed on this computer, fall back to the Steam sign-in dialog.
 pub(crate) fn connect_steam_one_click(window: &mut Window, cx: &mut App) {
@@ -278,6 +302,74 @@ pub(crate) fn connect_steam_one_click(window: &mut Window, cx: &mut App) {
                 Ok(false) => {
                     open_login_dialog(Runner::Steam, window, cx);
                 }
+                Err(e) => notify_error(
+                    t_args(
+                        "manage.accounts.refresh_failed",
+                        &[("store", Runner::Steam.store_name())],
+                    ),
+                    &e,
+                    window,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+}
+
+/// Open CrossOver (or its bottles folder when CrossOver.app is missing)
+/// so the user can create the missing bottle. macOS only: bottles are a
+/// macOS story in v1.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_crossover_for_bottle(window: &mut Window, cx: &mut App) {
+    let app = backend(cx).settings.app();
+    let bottles = irori_runtime::locations::crossover_bottles_dir(&app);
+    let target = [
+        "/Applications/CrossOver.app",
+        "/Applications/CrossOver Preview.app",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_dir())
+    .unwrap_or(bottles);
+    let task = irori_ui::run(cx, async move {
+        irori_core::process::open_detached(
+            &irori_core::process::CommandSpec::new("/usr/bin/open").arg(&target),
+        )
+        .await
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(e) = task.await {
+                let _ = cx.update(|window, cx| {
+                    notify_error(
+                        t("manage.onboarding.sources.windows_steam.open_crossover_action"),
+                        &e,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+}
+
+/// Install Windows Steam into the configured CrossOver bottle in one click
+/// (downloading it when needed), then rescan the library.
+pub(crate) fn provision_windows_steam_one_click(window: &mut Window, cx: &mut App) {
+    let b = backend(cx);
+    let task = irori_ui::run(cx, async move { b.provision_windows_steam().await });
+    window
+        .spawn(cx, async move |cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(true) => {
+                    notify_success(
+                        t("manage.onboarding.sources.windows_steam.ready_short"),
+                        window,
+                        cx,
+                    );
+                }
+                Ok(false) => {}
                 Err(e) => notify_error(
                     t_args(
                         "manage.accounts.refresh_failed",
@@ -328,6 +420,9 @@ pub(crate) fn store_cards(cx: &App) -> Vec<StoreCard> {
                 installed: installed_counts.get(&runner).copied().unwrap_or(0),
                 disabled: !store_enabled(app, runner),
                 steam_local: app.steam_local,
+                steam_bottle: (runner == Runner::Steam)
+                    .then(|| crate::steam_library::windows_bottle_state(cx))
+                    .flatten(),
                 expired: accounts.login_expired(runner).map(str::to_string),
                 local: !runner.has_account(),
                 accounts: accounts.accounts(runner).to_vec(),

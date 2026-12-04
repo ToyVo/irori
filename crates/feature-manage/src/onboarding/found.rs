@@ -501,6 +501,7 @@ mod tests {
             installed: 0,
             disabled: false,
             steam_local: true,
+            steam_bottle: None,
             expired: None,
             local: false,
             accounts: Vec::new(),
